@@ -3,10 +3,21 @@
 #pragma once
 #include <math.h>
 #include <algorithm>
+#include <thread>
 #include <vector>
 #include "thermal.h"
 
 namespace enhance {
+
+// Runs work(first, end) over all rows. Pictures of the larger cameras are shared among up to 4 threads.
+template <class F> void rows(int w, int h, F work) {
+    const int n = w * h < 90000 ? 1 : std::min(4, std::max(1, (int)std::thread::hardware_concurrency()));
+    std::thread t[4];
+    int started = 0;
+    try { for (; started < n - 1; started++) t[started] = std::thread(work, h * started / n, h * (started + 1) / n); } catch (...) {}
+    work(h * started / n, h);
+    for (int i = 0; i < started; i++) t[i].join();
+}
 
 class Enhancer {
     int w = 0, h = 0, level = 0;
@@ -27,19 +38,19 @@ class Enhancer {
     // Weighted sum of neighbors, first along rows and then along columns
     void blur(const std::vector<float>& in, std::vector<float>& out, const float* k, int r) {
         c.resize(in.size()); out.resize(in.size());
-        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        rows(w, h, [&](int y0, int y1) { for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
             float s = 0;
             for (int i = -r; i <= r; i++) s += k[i + r] * in[(size_t)y * w + std::min(w - 1, std::max(0, x + i))];
             c[(size_t)y * w + x] = s;
-        }
-        for (int y = 0; y < h; y++) {
+        } });
+        rows(w, h, [&](int y0, int y1) { for (int y = y0; y < y1; y++) {
             float* o = &out[(size_t)y * w];
             std::fill(o, o + w, 0.f);
             for (int i = -r; i <= r; i++) {
                 const float* p = &c[(size_t)std::min(h - 1, std::max(0, y + i)) * w];
                 for (int x = 0; x < w; x++) o[x] += k[i + r] * p[x];
             }
-        }
+        } });
     }
 
 public:
@@ -71,7 +82,7 @@ public:
         for (int i = 0; i < 66; i++) { const float d = i * 3 / 64.f; like[i] = i >= 64 ? 0 : expf(-d * d / 2); }
         float near_[25];
         for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) near_[(y + 2) * 5 + x + 2] = expf(-(x * x + y * y) / 3.4f);
-        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        rows(w, h, [&](int y0, int y1) { for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
             const float v = mean[(size_t)y * w + x];
             float s = 0, k = 0;
             for (int j = -2; j <= 2; j++) {
@@ -83,13 +94,13 @@ public:
                 }
             }
             a[(size_t)y * w + x] = s / k;
-        }
+        } });
 
         // 3. Bring out edges and fine detail, but only a little past the values around them
         static const float soft[7] = {0.0366f, 0.1113f, 0.2167f, 0.2708f, 0.2167f, 0.1113f, 0.0366f};
         blur(a, b, soft, 3);
         const float gain = strength == 2 ? 2.0f : 1.1f, past = strength == 2 ? 0.22f : 0.12f, core = noise * 0.25f;
-        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        rows(w, h, [&](int y0, int y1) { for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
             const size_t i = (size_t)y * w + x;
             float lo = a[i], hi = a[i];
             for (int j = std::max(0, y - 1); j <= std::min(h - 1, y + 1); j++)
@@ -101,7 +112,7 @@ public:
             d = d > core ? d - core : d < -core ? d + core : 0; // leftover grain is not detail
             const float extra = (hi - lo) * past;
             o.t[i] = std::min(hi + extra, std::max(lo - extra, a[i] + gain * d));
-        }
+        } });
         return o;
     }
 };

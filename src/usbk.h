@@ -111,6 +111,32 @@ public:
         UINT done = 0;
         return api().UsbK_ControlTransfer(h, s, p, n, &done, NULL);
     }
+    // ---------- settings inside the P2 Pro ----------
+    // Vendor requests as described in https://github.com/LeoDJ/P2Pro-Viewer and https://github.com/mbuesch/p2pro-rs.
+    // False when it takes too long, the camera reports an error, or "stop" is set.
+    bool ready(HANDLE stop, DWORD ms) {
+        for (const DWORD t = GetTickCount();;) {
+            BYTE b = 0xFF;
+            if (!control(0xC1, 0x44, 0x78, 0x0200, &b, 1)) return false;
+            if (!(b & 3)) return true;
+            if (b & 0xFC) { SetLastError(ERROR_GEN_FAILURE); return false; }
+            if (GetTickCount() - t > ms) { SetLastError(ERROR_TIMEOUT); return false; }
+            if (WaitForSingleObject(stop, 5) == WAIT_OBJECT_0) { SetLastError(ERROR_OPERATION_ABORTED); return false; }
+        }
+    }
+    enum { GAIN = 5 }; // 1 high: sensitive, up to about 120 C. 0 low: up to 550 C.
+    bool property(int code, int which, int value, int bytes, HANDLE stop, DWORD ms) {
+        BYTE a[8] = {(BYTE)code, (BYTE)(code >> 8), 0, (BYTE)which, 0, 0, (BYTE)(value >> 8), (BYTE)value}, b[8] = {};
+        b[7] = (BYTE)bytes;
+        return control(0x41, 0x45, 0x78, 0x9D00, a, 8) && control(0x41, 0x45, 0x78, 0x1D08, b, 8) && ready(stop, ms);
+    }
+    int getProperty(int which, HANDLE stop) { // -1 when it can't be read
+        BYTE r[2] = {};
+        if (!property(0x8514, which, 0, 2, stop, 3000) || !control(0xC1, 0x44, 0x78, 0x1D10, r, 2)) return -1;
+        return r[0] << 8 | r[1];
+    }
+    bool setProperty(int which, int value, HANDLE stop) { return property(0xC514, which, value, 0, stop, 15000); }
+
     // Asks for the picture size with temperatures and starts the stream
     bool start(std::string& note) {
         Api& a = api();

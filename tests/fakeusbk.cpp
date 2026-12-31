@@ -132,7 +132,31 @@ X BOOL KUSB_API UsbK_GetDescriptor(KUSB_HANDLE, UCHAR t, UCHAR, USHORT, PUCHAR b
     if (t != 2) return FALSE;
     *got = min(n, (UINT)desc.size()); memcpy(b, desc.data(), *got); return TRUE;
 }
+// The settings mailbox of the P2 Pro. FAKEUSB_GAIN: refuse (error when set), mute (no answers), low (starts there)
+static BOOL mailbox(const WINUSB_SETUP_PACKET& s, PUCHAR b, UINT n, PUINT got) {
+    static BYTE head[8]; static bool half = false; static int gain = env("FAKEUSB_GAIN") == "low" ? 0 : 1, answer = 0; static DWORD until = 0; static BYTE error = 0;
+    const std::string g = env("FAKEUSB_GAIN");
+    if (g == "mute") { SetLastError(ERROR_SEM_TIMEOUT); return FALSE; }
+    if (s.Value != 0x78 || n != s.Length) say("MISTAKE: mailbox value %04X", s.Value);
+    const bool busy = GetTickCount() < until;
+    *got = n;
+    if (s.RequestType == 0x41 && s.Request == 0x45 && n == 8) {
+        if (busy) say("MISTAKE: command while busy");
+        if (s.Index == 0x9D00) { memcpy(head, b, 8); half = true; return TRUE; }
+        if (s.Index != 0x1D08 || !half) say("MISTAKE: mailbox %04X", s.Index);
+        half = false; error = 0;
+        const int code = head[0] | head[1] << 8, which = head[2] << 8 | head[3], v = head[4] << 24 | head[5] << 16 | head[6] << 8 | head[7];
+        if (which != 5 || (code == 0x8514 ? v != 0 || b[7] != 2 : code != 0xC514 || v > 1 || b[7])) say("MISTAKE: command %04X %d %d", code, which, v);
+        if (code == 0x8514) { answer = gain; until = GetTickCount() + 20; }
+        else { say("gain set to %d", v); until = GetTickCount() + 1500; if (g == "refuse") error = 0x04; else gain = v; }
+        return TRUE;
+    }
+    if (s.RequestType == 0xC1 && s.Request == 0x44 && s.Index == 0x200 && n == 1) { b[0] = busy ? 1 : 0; if (error) b[0] = error | 1; return TRUE; }
+    if (s.RequestType == 0xC1 && s.Request == 0x44 && s.Index == 0x1D10 && n == 2) { if (busy) say("MISTAKE: answer read too early"); b[0] = 0; b[1] = (BYTE)answer; return TRUE; }
+    say("MISTAKE: unknown mailbox request %02X %02X %04X", s.RequestType, s.Request, s.Index); return FALSE;
+}
 X BOOL KUSB_API UsbK_ControlTransfer(KUSB_HANDLE, WINUSB_SETUP_PACKET s, PUCHAR b, UINT n, PUINT got, LPOVERLAPPED) {
+    if ((s.RequestType & 0x60) == 0x40) return mailbox(s, b, n, got);
     if (s.Index != 1 || n != 26 || s.Length != n || !claimed) say("MISTAKE: control request index %d length %d", s.Index, n);
     if (s.RequestType == 0x21 && s.Request == 1 && s.Value == 0x100) memcpy(probe, b, 26);
     else if (s.RequestType == 0xA1 && s.Request == 0x81 && s.Value == 0x100) {

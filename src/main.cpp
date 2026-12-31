@@ -11,7 +11,9 @@ using std::min; using std::max;
 #include <map>
 #include "link.h"
 #include "enhance.h"
+#include "tone.h"
 #include "web.h"
+#include "about.h"
 using namespace Gdiplus;
 
 enum { WM_PRESENT = WM_APP + 20 };
@@ -20,7 +22,7 @@ enum {
     ID_REMPOS, ID_AUTOCON, ID_REMGRAPH, ID_DISCONNECT, ID_EXIT, ID_VERSION, ID_LOG, ID_GRAPHCOLOR,
     ID_READ, ID_HOLD, ID_LOCK, ID_MIRROR, ID_SMOOTH, ID_MARKHOT, ID_MARKSPOT, ID_MARKCOLD, ID_CENTER,
     ID_FAHRENHEIT, ID_CALIBRATE, ID_AUTOCAL, ID_SAVE, ID_BAR,
-    ID_SPAN = 200, ID_TRANS = 220, ID_OUTLINE = 240, ID_PALETTE = 250, ID_TURN = 260, ID_SOURCE = 270, ID_ZOOM = 280, ID_ENHANCE = 290, ID_PORT = 300,
+    ID_SPAN = 200, ID_TRANS = 220, ID_OUTLINE = 240, ID_PALETTE = 250, ID_TURN = 260, ID_SOURCE = 270, ID_ZOOM = 280, ID_ENHANCE = 290, ID_SENSE = 295, ID_RANGE = 85, ID_PORT = 300,
     TIMER_FRAME = 1, TIMER_CLICK, TIMER_TOAST
 };
 static const int SPANS[] = {5, 10, 30, 60, 300, 900};
@@ -50,6 +52,9 @@ static const Palette PALETTES[] = {
     {L"Red hot", 5, {RGB(0, 0, 0), RGB(110, 110, 110), RGB(215, 215, 215), RGB(255, 120, 40), RGB(230, 0, 0)}},
 };
 enum { NPALETTES = 6, VIVID = 2 };
+static const wchar_t* const SENSE_NAMES[] = {L"&Low  (even color scale)", L"&Medium", L"&High", L"&Very high  (most detail beside hot parts)"};
+static const float SENSE_AMOUNT[] = {0, 0.5f, 0.75f, 0.92f};
+static const wchar_t* const RANGE_NAMES[] = {L"Up to &550 \u00B0C  (from 20 \u00B0C, more noise)", L"Up to &120 \u00B0C  (from -20 \u00B0C, clearest)", L"&Automatic"};
 static const wchar_t* const ENHANCE_NAMES[] = {L"Off", L"Normal", L"Strong"};
 
 // ---------- settings ----------
@@ -58,9 +63,10 @@ struct Config {
     bool rememberPos = true, autoConnect = true, rememberGraph = true;
     bool graph = true, read = true, topmost = false, clean = false;
     bool mirror = false, smooth = true, fahrenheit = false, bar = true, mark[NSOURCES] = {true, true, false};
-    int palette = 0, turns = 0, source = HOT, zoom = 0, enhance = 1;
+    int palette = 0, turns = 0, source = HOT, zoom = 0, enhance = 1, sense = 1, range = RANGE_120;
     double spotX = 0.5, spotY = 0.5; // on the sensor, so it stays on the same part when the picture is turned
     int span = 30, x = 0, y = 0, w = 0, h = 0;
+    int camW = 256, camH = 192; // pixels of the last camera, so the window has its shape from the start
     COLORREF text = RGB(120, 255, 180), back = RGB(14, 17, 22), trace = RGB(63, 169, 245);
     int transparency = 50, outline = 1, webPort = 6163;
     bool warned = false;
@@ -103,10 +109,14 @@ struct Config {
             x = num(L"Window", L"X", 0); y = num(L"Window", L"Y", 0);
             w = num(L"Window", L"Width", 0); h = num(L"Window", L"Height", 0);
         }
+        camW = num(L"Picture", L"CameraWidth", 256); camH = num(L"Picture", L"CameraHeight", 192);
+        if (camW < 16 || camW > 4096 || camH < 16 || camH > 4096) { camW = 256; camH = 192; }
         topmost = num(L"Window", L"AlwaysOnTop", 0);
         clean = num(L"Window", L"HideFrame", 0);
         palette = max(0, min(NPALETTES - 1, num(L"Picture", L"Colors", VIVID)));
         enhance = max(0, min(2, num(L"Picture", L"Enhance", 1)));
+        sense = max(0, min(3, num(L"Picture", L"Sensitivity", 1)));
+        range = max(0, min(2, num(L"Picture", L"CameraRange", RANGE_120)));
         turns = num(L"Picture", L"Turn", 0) / 90 & 3;
         mirror = num(L"Picture", L"Mirror", 0);
         smooth = num(L"Picture", L"Smooth", 1);
@@ -145,11 +155,14 @@ struct Config {
         put(L"Window", L"HideFrame", clean);
         put(L"Picture", L"Colors", palette); // was "Palette" up to version 1.3, with other numbers
         put(L"Picture", L"Enhance", enhance);
+        put(L"Picture", L"Sensitivity", sense); // 0 low ... 3 very high
+        put(L"Picture", L"CameraRange", range); // 0 up to 550 C, 1 up to 120 C, 2 automatic
         put(L"Picture", L"Turn", turns * 90);
         put(L"Picture", L"Mirror", mirror);
         put(L"Picture", L"Smooth", smooth);
         put(L"Picture", L"ColorScale", bar);
         put(L"Window", L"VideoScale", zoom);
+        put(L"Picture", L"CameraWidth", camW); put(L"Picture", L"CameraHeight", camH);
         put(L"Picture", L"MarkHottest", mark[HOT]);
         put(L"Picture", L"MarkSpot", mark[SPOT]);
         put(L"Picture", L"MarkColdest", mark[COLD]);
@@ -187,6 +200,9 @@ static float scaleLo = 0, scaleHi = 1;    // temperatures of the first and last 
 static bool have = false, hold = false, lock = false;
 static std::wstring toast;                // short message over the picture
 static DWORD paletteLut[1024];
+static Tone tone;                         // which part of the colors each temperature gets
+enum { SHADES = 16384 };
+static DWORD shadeLut[SHADES];           // color of each temperature from scaleLo to scaleHi
 static std::deque<Sample> samples;
 static HWND wnd;
 static HMENU menu, portMenu;
@@ -324,10 +340,8 @@ static std::wstring statusText() {
 
 // ---------- picture ----------
 struct ImageLayout { RectF pic, bar; float px; };
-static float aspect() { // width / height, before the first picture too
-    if (pic.w) return (float)pic.w / pic.h;
-    return cfg.turns & 1 ? 0.75f : 4 / 3.f;
-}
+static int picW() { return cfg.turns & 1 ? cfg.camH : cfg.camW; } // as shown, before the first picture too
+static int picH() { return cfg.turns & 1 ? cfg.camW : cfg.camH; }
 static float barWidth(float px) { return cfg.bar ? px * 4.6f : 0; }
 static ImageLayout placeImage(RectF r, float px, float w, float h) {
     ImageLayout l;
@@ -337,15 +351,12 @@ static ImageLayout placeImage(RectF r, float px, float w, float h) {
     l.bar = RectF(x + w + px * 0.6f, y, px * 0.9f, h);
     return l;
 }
-static ImageLayout imageLayout(RectF r) { // as large as fits
-    const float px = max(11.f, min(r.Height * 0.05f, r.Width * 0.034f)), a = aspect();
-    const float w = min(r.Width - barWidth(px), r.Height * a), h = w / a;
-    return placeImage(r, px, max(1.f, floorf(w)), max(1.f, floorf(h)));
-}
+static void buildShades() { for (int i = 0; i < SHADES; i++) shadeLut[i] = paletteLut[(int)(tone.color((float)i / (SHADES - 1)) * 1023)]; }
 // Temperatures are enlarged first and colored afterwards, which keeps edges and colors clean
 static void drawPixels(DWORD* bits, int W, int H, RectF r) {
     const int x0 = (int)r.X, y0 = (int)r.Y, w = (int)r.Width, h = (int)r.Height;
-    const float k = 1023 / max(0.01f, scaleHi - scaleLo);
+    const float k = (SHADES - 1) / max(0.01f, scaleHi - scaleLo);
+    buildShades();
     struct Col { int at[4]; float k[4]; }; // four source pixels and their weights
     auto map = [](int i, int n, int src) {
         Col c = {};
@@ -370,7 +381,7 @@ static void drawPixels(DWORD* bits, int W, int H, RectF r) {
         for (int x = 0; x < w && x0 + x < W; x++) {
             const Col& c = cols[x];
             const float t = c.k[0] * line[c.at[0]] + c.k[1] * line[c.at[1]] + c.k[2] * line[c.at[2]] + c.k[3] * line[c.at[3]];
-            o[x] = paletteLut[t <= 0 ? 0 : t >= 1023 ? 1023 : (int)t];
+            o[x] = shadeLut[t <= 0 ? 0 : t >= SHADES - 1 ? SHADES - 1 : (int)t];
         }
     }
 }
@@ -414,7 +425,7 @@ static void drawImageText(Graphics& g, const ImageLayout& l) {
     for (int i = 0; i <= n; i++) {
         const float y = l.bar.Y + l.bar.Height * i / n;
         const float ty = max(l.bar.Y, min(l.bar.Y + l.bar.Height - px * 1.2f, y - px * 0.6f));
-        label(g, degrees(scaleHi + (scaleLo - scaleHi) * i / n), px * 0.85f, RectF(tx, ty, tw, px * 1.2f), StringAlignmentNear,
+        label(g, degrees(scaleLo + (scaleHi - scaleLo) * tone.temperature(1 - (float)i / n)), px * 0.85f, RectF(tx, ty, tw, px * 1.2f), StringAlignmentNear,
               white, cfg.outline ? FontStyleBold : FontStyleRegular);
     }
 }
@@ -691,13 +702,39 @@ struct Surface { // off-screen picture with transparency (premultiplied)
 static unsigned version = 1; // goes up when text, digits, axes or settings change
 static int windowView() { return VIEW_IMAGE | (cfg.read ? VIEW_READ : 0) | (cfg.graph ? VIEW_GRAPH : 0); }
 
-struct Layout { RectF image, read, graph; };
+struct Layout { RectF image, read, graph; ImageLayout in; bool wide; };
+// The outline follows the camera picture: this is the size it takes around a picture w pixels wide
+struct Box { float w, h, px, W, H; };
+static Box boxFor(float w) {
+    Box b;
+    b.w = max(1.f, floorf(w)); b.h = max(1.f, roundf(b.w * picH() / picW()));
+    b.px = max(11.f, max(b.w, b.h * 0.8f) * 0.036f);
+    const float m = max(5.f, roundf(max(b.w, b.h) * 0.027f));
+    b.W = ceilf(b.w + 2 * m + barWidth(b.px)); b.H = b.h + 2 * m;
+    return b;
+}
+// The largest one with this much room. "below" is the height needed under it, as a share of its width.
+static Box largestBox(float W, float H, float below = 0) {
+    float lo = 1, hi = max(2.f, W);
+    while (hi - lo > 0.5f) {
+        const float w = (lo + hi) / 2;
+        const Box b = boxFor(w);
+        (b.W <= W && b.H + b.W * below <= H ? lo : hi) = w;
+    }
+    return boxFor(lo);
+}
+static const float READ_SHARE = 0.19f, GRAPH_MIN = 0.2f; // height of the numbers per width; of the graph per window height
+static bool isWide(float w, float h, int view) { return view & VIEW_IMAGE && view & (VIEW_READ | VIEW_GRAPH) && w > h * 1.7f; }
 static Layout arrange(RectF all, int view, float gap) {
-    Layout l = {all, all, all};
+    Layout l = {all, all, all, {}, false};
     const bool im = view & VIEW_IMAGE, rd = view & VIEW_READ, gr = view & VIEW_GRAPH;
-    if (im && (rd || gr) && all.Width > all.Height * 1.7f) { // wide window: numbers and graph beside the picture
-        l.image.Width = min(all.Width * 0.64f, all.Height * (aspect() + 0.25f));
-        RectF side(all.X + l.image.Width + gap, all.Y, all.Width - l.image.Width - gap, all.Height);
+    if (isWide(all.Width, all.Height, view)) { // numbers and graph beside the picture
+        const Box b = largestBox(all.Width * 0.64f, all.Height);
+        const float y = floorf(all.Y + (all.Height - b.H) / 2);
+        l.wide = true;
+        l.image = RectF(all.X, y, b.W, b.H);
+        l.in = placeImage(l.image, b.px, b.w, b.h);
+        RectF side(all.X + b.W + gap, y, all.Width - b.W - gap, b.H);
         l.read = l.graph = side;
         if (rd && gr) {
             l.read.Height = min(side.Height * 0.4f, side.Width * 0.32f);
@@ -705,31 +742,45 @@ static Layout arrange(RectF all, int view, float gap) {
         }
         return l;
     }
-    if (rd && (im || gr)) l.read.Height = min(all.Height * 0.20f, all.Width * 0.19f);
-    if (gr && im) l.graph.Height = all.Height * (rd ? 0.25f : 0.28f);
-    else if (gr && rd) l.graph.Height = all.Height - l.read.Height - gap;
-    if (im) {
-        if (rd) l.image.Height -= l.read.Height + gap;
-        if (gr) l.image.Height -= l.graph.Height + gap;
-        l.read.Y = all.Y + l.image.Height + gap;
+    if (!im) {
+        if (rd && gr) {
+            l.read.Height = min(all.Height * 0.20f, all.Width * READ_SHARE);
+            l.graph.Height = all.Height - l.read.Height - gap;
+            l.graph.Y = all.Y + all.Height - l.graph.Height;
+        }
+        return l;
     }
-    if (gr) l.graph.Y = all.Y + all.Height - l.graph.Height;
+    // One column as wide as the box around the picture. The graph takes the height that is left.
+    const float gaps = (rd ? gap : 0) + (gr ? gap : 0);
+    const Box b = largestBox(all.Width, all.Height - gaps - (gr ? all.Height * GRAPH_MIN : 0), rd ? READ_SHARE : 0);
+    const float read = rd ? floorf(b.W * READ_SHARE) : 0;
+    const float x = floorf(all.X + (all.Width - b.W) / 2);
+    float y = gr ? all.Y : floorf(all.Y + max(0.f, all.Height - b.H - read - gaps) / 2);
+    l.image = RectF(x, y, b.W, b.H);
+    l.in = placeImage(l.image, b.px, b.w, b.h);
+    y += b.H + gap;
+    if (rd) { l.read = RectF(x, y, b.W, read); y += read + gap; }
+    if (gr) l.graph = RectF(x, y, b.W, all.Y + all.Height - y);
     return l;
 }
+static float lineFor(int w, int h) { return max(1.5f, min(w, h) * 0.004f); }
+static float edgeFor(int w, int h) { return lineFor(w, h) / 2 + 1; }
+static float gapFor(int w, int h) { return max(4.f, min(w, h) * 0.015f); }
 static RectF inside(RectF r) {
     const float m = max(5.f, min(r.Width, r.Height) * 0.06f);
     return RectF(r.X + m * 1.3f, r.Y + m, r.Width - 2.6f * m, r.Height - 2 * m);
 }
-static RectF insideImage(RectF r) { const float m = max(5.f, min(r.Width, r.Height) * 0.035f); r.Inflate(-m, -m); return r; }
+
 
 // The other way round: the video has a fixed size and the window gets the size that takes
-struct Fixed { Layout l; ImageLayout image; int w, h; };
-static Fixed fixedLayout(int view, int zoom) {
-    Fixed f;
-    const float w = (float)zoom * (pic.w ? pic.w : cfg.turns & 1 ? 192 : 256), h = (float)zoom * (pic.h ? pic.h : cfg.turns & 1 ? 256 : 192);
-    const float px = max(11.f, w * 0.036f), m = zoom * 7.f, gap = zoom * 2.f + 2, W = ceilf(w + 2 * m + barWidth(px));
+struct Fixed { Layout l; int w, h; };
+static float zoomNow = 0; // the chosen size, or less when the screen is too small for it
+static Fixed fixedLayout(int view, float zoom) {
+    Fixed f = {};
+    const float w = floorf(zoom * picW()), h = roundf(w * picH() / picW());
+    const float px = max(11.f, max(w, h * 0.8f) * 0.036f), m = roundf(zoom * 7), gap = roundf(zoom * 2 + 2), W = ceilf(w + 2 * m + barWidth(px));
     f.l.image = RectF(2, 2, W, h + 2 * m);
-    f.image = placeImage(f.l.image, px, w, h);
+    f.l.in = placeImage(f.l.image, px, w, h);
     float y = f.l.image.GetBottom();
     if (view & VIEW_READ) { f.l.read = RectF(2, y + gap, W, floorf(W * 0.19f)); y = f.l.read.GetBottom(); }
     if (view & VIEW_GRAPH) { f.l.graph = RectF(2, y + gap, W, floorf(W * 0.38f)); y = f.l.graph.GetBottom(); }
@@ -745,21 +796,18 @@ struct Canvas {
     unsigned drawn = 0;
     std::vector<float> look; // what the backdrop and boxes were drawn for
     // backdrop: 0 transparent, 1 checkerboard (stands for "see-through" in a normal window), 2 background color
-    void render(int w, int h, int view, int backdrop, int zoom = 0) {
+    void render(int w, int h, int view, int backdrop, float zoom = 0) {
         if (!still.bits || still.w != w || still.h != h) { base.fit(w, h); still.fit(w, h); frame.fit(w, h); drawn = 0; look.clear(); }
         if (!base.bits || !still.bits || !frame.bits) return;
-        const float line = max(1.5f, min(w, h) * 0.004f), o = line / 2 + 1, gap = max(4.f, min(w, h) * 0.015f);
+        const float line = lineFor(w, h), o = edgeFor(w, h), gap = gapFor(w, h);
         Layout l;
-        ImageLayout il = {};
         if (zoom) {
             Fixed f = fixedLayout(view, zoom);
             const float dx = (float)max(0, (w - f.w) / 2), dy = (float)max(0, (h - f.h) / 2); // when Windows makes the window larger
-            for (RectF* q : {&f.l.image, &f.l.read, &f.l.graph, &f.image.pic, &f.image.bar}) q->Offset(dx, dy);
-            l = f.l; il = f.image;
-        } else {
-            l = arrange(RectF(o, o, w - 2 * o, h - 2 * o), view, gap);
-            if (view & VIEW_IMAGE) il = imageLayout(insideImage(l.image));
-        }
+            for (RectF* q : {&f.l.image, &f.l.read, &f.l.graph, &f.l.in.pic, &f.l.in.bar}) q->Offset(dx, dy);
+            l = f.l;
+        } else l = arrange(RectF(o, o, w - 2 * o, h - 2 * o), view, gap);
+        const ImageLayout il = l.in;
         GraphView gv;
         bool stale = drawn != version;
         if (view & VIEW_GRAPH) {
@@ -770,7 +818,8 @@ struct Canvas {
         if (stale) {
             const std::vector<float> want = {(float)view, (float)backdrop, (float)cfg.transparency, (float)cfg.back, (float)cfg.text,
                                              (float)cfg.trace, l.image.X, l.image.Y, l.image.Width, l.image.Height,
-                                             l.read.Y, l.read.Height, l.graph.Y, l.graph.Height};
+                                             l.read.X, l.read.Y, l.read.Width, l.read.Height,
+                                             l.graph.X, l.graph.Y, l.graph.Width, l.graph.Height};
             if (look != want) {
                 look = want;
                 Bitmap b(w, h, w * 4, PixelFormat32bppPARGB, (BYTE*)base.bits);
@@ -821,7 +870,7 @@ struct Canvas {
 static Canvas winCanvas, webCanvas[VIEW_ALL + 1];
 
 static void paint(HDC dc, int w, int h) {
-    winCanvas.render(w, h, windowView(), 1, cfg.zoom);
+    winCanvas.render(w, h, windowView(), 1, cfg.zoom ? zoomNow : 0);
     BitBlt(dc, 0, 0, w, h, winCanvas.frame.dc, 0, 0, SRCCOPY);
 }
 // Without title bar and menu the window itself is see-through
@@ -830,7 +879,7 @@ static void presentLayered() {
     GetWindowRect(wnd, &r);
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0 || IsIconic(wnd)) return;
-    winCanvas.render(w, h, windowView(), 0, cfg.zoom);
+    winCanvas.render(w, h, windowView(), 0, cfg.zoom ? zoomNow : 0);
     DWORD* p = winCanvas.frame.bits;
     if (!p) return;
     for (int i = 0; i < w * h; i++) if (!(p[i] >> 24)) p[i] = 0x01000000; // fully clear pixels would let clicks through
@@ -871,7 +920,7 @@ static void updateTimer() {
     if (cfg.graph && state == LINK_OK) SetTimer(wnd, TIMER_FRAME, 15, NULL);
     else KillTimer(wnd, TIMER_FRAME);
 }
-static enhance::Enhancer enhancer;
+static enhance::Enhancer enhancer; // for a picture on hold; new ones arrive enhanced
 static void clearReadings() { have = false; hold = false; calmTime = 0; pic = view_ = thermal::Frame(); enhancer.reset(); SetWindowTextW(wnd, APP); }
 static void setState(LinkState s) {
     state = s;
@@ -887,6 +936,7 @@ static void connectTo(const std::wstring& port) {
 }
 static void showToast(const std::wstring& s) { toast = s; SetTimer(wnd, TIMER_TOAST, 2500, NULL); redraw(); }
 
+static void updateTone(float speed) { tone.update(pic.t, scaleLo, scaleHi, SENSE_AMOUNT[cfg.sense], speed); }
 // Reads the hottest, coldest and chosen point of the picture and adapts the colors
 static void measure(bool newFrame) {
     if (!pic.w) return;
@@ -904,6 +954,7 @@ static void measure(bool newFrame) {
         const float c = (now_[HOT] + now_[COLD]) / 2, half = max(2.f, (now_[HOT] - now_[COLD]) / 2);
         const float k = have && newFrame ? 0.25f : 1.f; // glide, so a moving hot part does not make the colors flicker
         scaleLo += (c - half - scaleLo) * k; scaleHi += (c + half - scaleHi) * k;
+        updateTone(k);
     }
     const double t = now();
     if (!have || !newFrame || t - calmTime > 0.2) { calmTime = t; memcpy(calm, now_, sizeof calm); }
@@ -916,17 +967,19 @@ static void reorient() {
     measure(false);
 }
 
-static void fitWindow();
+static void fitWindow(bool byHand = false);
+static void capturePos();
 static void onFrame() {
     auto f = link_.take();
     if (!f || state != LINK_OK || hold) return;
-    const int oldW = pic.w, oldH = pic.h;
-    source = std::move(*f);
-    better = enhancer.run(source, cfg.enhance);
+    source = std::move(f->raw);
+    const bool other = source.w != cfg.camW || source.h != cfg.camH; // a camera with another resolution
+    if (other) { cfg.camW = source.w; cfg.camH = source.h; }
+    better = std::move(f->better);
     pic = thermal::orient(source, cfg.turns, cfg.mirror);
     view_ = thermal::orient(better, cfg.turns, cfg.mirror);
     measure(true);
-    if (pic.w != oldW || pic.h != oldH) fitWindow();
+    if (other) { fitWindow(); capturePos(); cfg.save(); }
     const double t = now();
     Sample s = {t, {now_[HOT], now_[SPOT], now_[COLD]}};
     samples.push_back(s);
@@ -954,7 +1007,7 @@ static void savePicture() {
     const std::wstring old = std::move(toast);
     toast.clear();
     c.drawn = 0;
-    c.render(r.right, r.bottom, windowView(), 2, cfg.zoom);
+    c.render(r.right, r.bottom, windowView(), 2, cfg.zoom ? zoomNow : 0);
     toast = old;
     const std::wstring dir = cfg.file.substr(0, cfg.file.find_last_of(L'\\') + 1) + L"Pictures";
     CreateDirectoryW(dir.c_str(), NULL);
@@ -993,29 +1046,192 @@ static bool pickColor(COLORREF& c) {
     c = cc.rgbResult;
     return true;
 }
-static SIZE fitted; // window size that belongs to the chosen video size
-static void fitWindow() {
-    if (!cfg.zoom || !wnd || IsIconic(wnd)) return;
-    const int zoom = cfg.zoom;
-    if (IsZoomed(wnd)) ShowWindow(wnd, SW_RESTORE);
-    cfg.zoom = zoom;
-    const Fixed f = fixedLayout(windowView(), zoom);
+static SIZE fitted;                       // window size that belongs to the chosen video size
+static float freeArea = 0, freeGraph = 0; // free size: pixels the picture covers, and height of the graph
+static int sized = 0;                     // the edge that was dragged (WMSZ_...)
+
+static RECT workArea() {
+    MONITORINFO mi = {sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST), &mi);
+    return mi.rcWork;
+}
+static void sizeClient(int w, int h) {
+    RECT o, c;
+    GetWindowRect(wnd, &o);
+    const RECT was = o, a = workArea();
     for (int i = 0; i < 3; i++) { // the menu may wrap to more lines, which changes the space left
-        RECT o, c;
         GetWindowRect(wnd, &o);
         GetClientRect(wnd, &c);
-        if (c.right == f.w && c.bottom == f.h) break;
-        SetWindowPos(wnd, NULL, 0, 0, o.right - o.left + f.w - c.right, o.bottom - o.top + f.h - c.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (c.right == w && c.bottom == h) break;
+        SetWindowPos(wnd, NULL, 0, 0, o.right - o.left + w - c.right, o.bottom - o.top + h - c.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    RECT o;
     GetWindowRect(wnd, &o);
-    fitted = {o.right - o.left, o.bottom - o.top};
+    // A window that was fully on the screen stays there when it grows
+    const int dx = was.right <= a.right && o.right > a.right ? max(a.left, o.left - (o.right - a.right)) - o.left : 0;
+    const int dy = was.bottom <= a.bottom && o.bottom > a.bottom ? max(a.top, o.top - (o.bottom - a.bottom)) - o.top : 0;
+    if (dx < 0 || dy < 0) SetWindowPos(wnd, NULL, o.left + min(0, dx), o.top + min(0, dy), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static bool arranged() { // placed at a side of the screen by Windows
+    typedef BOOL (WINAPI *Fn)(HWND);
+    static const Fn f = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"user32"), "IsWindowArranged");
+    return f && f(wnd);
+}
+// Gives the window the size that leaves nothing empty around the outlines.
+// Free size: keeps the size of the picture, or takes it from the window after its edges were dragged by hand.
+static void fitWindow(bool byHand) {
+    if (!wnd || IsIconic(wnd)) return;
+    RECT o, c;
+    GetWindowRect(wnd, &o);
+    GetClientRect(wnd, &c);
+    const RECT a = workArea();
+    const int view = windowView();
+    if (cfg.zoom) {
+        const int zoom = cfg.zoom;
+        if (IsZoomed(wnd)) { ShowWindow(wnd, SW_RESTORE); GetWindowRect(wnd, &o); GetClientRect(wnd, &c); }
+        cfg.zoom = zoom;
+        const int maxW = a.right - a.left - (o.right - o.left - c.right), maxH = a.bottom - a.top - (o.bottom - o.top - c.bottom);
+        Fixed f = fixedLayout(view, zoomNow = (float)zoom);
+        while ((f.w > maxW || f.h > maxH) && zoomNow > 0.3f) f = fixedLayout(view, zoomNow -= 0.02f);
+        sizeClient(f.w, f.h);
+        GetWindowRect(wnd, &o);
+        fitted = {o.right - o.left, o.bottom - o.top};
+        freeArea = freeGraph = 0;
+        return;
+    }
+    if (IsZoomed(wnd) || arranged() || c.right < 1 || c.bottom < 1) return;
+    const int maxW = a.right - a.left - (o.right - o.left - c.right), maxH = a.bottom - a.top - (o.bottom - o.top - c.bottom);
+    float e = edgeFor(c.right, c.bottom), gap = gapFor(c.right, c.bottom);
+    const Layout l = arrange(RectF(e, e, c.right - 2 * e, c.bottom - 2 * e), view, gap);
+    if (l.wide) {
+        if (c.bottom - l.image.Height - 2 * e > 3) sizeClient(c.right, (int)ceilf(l.image.Height + 2 * e));
+        freeArea = freeGraph = 0;
+        return;
+    }
+    if (byHand || freeArea <= 0) {
+        Box b = {l.in.pic.Width, l.in.pic.Height};
+        const float w = c.right - 2 * e, h = c.bottom - 2 * e, open = 1e5f;
+        if (sized == WMSZ_LEFT || sized == WMSZ_RIGHT) b = largestBox(w, open); // one edge: the other direction follows
+        if ((sized == WMSZ_TOP || sized == WMSZ_BOTTOM) && !cfg.graph) b = largestBox(open, h - (cfg.read ? gap : 0), cfg.read ? READ_SHARE : 0);
+        freeArea = b.w * b.h;
+    }
+    if (cfg.graph && (byHand || freeGraph <= 0) && !(freeGraph > 0 && (sized == WMSZ_LEFT || sized == WMSZ_RIGHT))) freeGraph = l.graph.Height;
+    int w = 0, h = 0;
+    for (float pw = sqrtf(freeArea * picW() / picH()) + 0.5f; pw > 60; pw *= 0.98f) {
+        const Box b = boxFor(pw);
+        w = c.right; h = c.bottom;
+        for (int i = 0; i < 4; i++) {
+            e = edgeFor(w, h); gap = gapFor(w, h);
+            const float top = b.H + 2 * e + (cfg.read ? floorf(b.W * READ_SHARE) + gap : 0);
+            const float graph = cfg.graph ? max(min(freeGraph, max(b.W * 0.3f, maxH - top - gap)), (top + gap) * GRAPH_MIN / (1 - GRAPH_MIN) + 2) + gap : 0;
+            w = (int)ceilf(b.W + 2 * e); h = (int)ceilf(top + graph);
+        }
+        if (w <= maxW && h <= maxH) break;
+    }
+    if (abs(w - c.right) > 2 || abs(h - c.bottom) > 2) sizeClient(w, h);
+}
+
+// ---------- about ----------
+static const wchar_t* const LINKS[] = {L"https://www.youtube.com/@northwestrepair", L"https://northwestrepair.com"};
+static HWND about = NULL; // while it is open
+static INT_PTR CALLBACK aboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static Bitmap* logo = NULL;
+    static HFONT big = NULL, under = NULL;
+    static RECT place;
+    switch (m) {
+        case WM_INITDIALOG: {
+            about = h;
+            HRSRC res = FindResourceW(NULL, L"LOGO", (LPCWSTR)RT_RCDATA);
+            if (HGLOBAL data = res ? LoadResource(NULL, res) : NULL) {
+                IStream* s = NULL;
+                const DWORD n = SizeofResource(NULL, res);
+                HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, n);
+                memcpy(GlobalLock(copy), LockResource(data), n);
+                GlobalUnlock(copy);
+                if (CreateStreamOnHGlobal(copy, TRUE, &s) == S_OK) {
+                    Bitmap b(s);
+                    logo = b.Clone(0, 0, b.GetWidth(), b.GetHeight(), PixelFormat32bppPARGB);
+                    s->Release();
+                }
+            }
+            LOGFONTW f;
+            GetObjectW((HFONT)SendMessageW(h, WM_GETFONT, 0, 0), sizeof f, &f);
+            f.lfUnderline = TRUE; under = CreateFontIndirectW(&f);
+            f.lfUnderline = FALSE; f.lfWeight = FW_BOLD; f.lfHeight = f.lfHeight * 9 / 5; big = CreateFontIndirectW(&f);
+            SendDlgItemMessageW(h, IDC_COMPANY, WM_SETFONT, (WPARAM)big, TRUE);
+            RECT c, r = {0, 0, 82, 10};
+            GetClientRect(h, &c);
+            MapDialogRect(h, &r);
+            place = {(c.right - r.right) / 2, r.bottom, (c.right + r.right) / 2, r.bottom + r.right}; // square, in the middle
+            HDC dc = GetDC(h); // the links are as wide as their text
+            SelectObject(dc, under);
+            for (int i = 0; i < 2; i++) {
+                HWND b = GetDlgItem(h, IDC_YOUTUBE + i);
+                SetWindowTextW(b, LINKS[i]);
+                SIZE t;
+                RECT q;
+                GetTextExtentPoint32W(dc, LINKS[i], (int)wcslen(LINKS[i]), &t);
+                GetWindowRect(b, &q);
+                MapWindowPoints(NULL, h, (POINT*)&q, 2);
+                SetWindowPos(b, NULL, (c.right - t.cx - 8) / 2, q.top, t.cx + 8, t.cy + 4, SWP_NOZORDER);
+            }
+            SelectObject(dc, GetStockObject(SYSTEM_FONT));
+            ReleaseDC(h, dc);
+            SetFocus(h);
+            return FALSE;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            Graphics g(BeginPaint(h, &ps));
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            if (logo) g.DrawImage(logo, Rect(place.left, place.top, place.right - place.left, place.bottom - place.top));
+            EndPaint(h, &ps);
+            return TRUE;
+        }
+        case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN:
+            SetBkColor((HDC)w, RGB(255, 255, 255));
+            SetTextColor((HDC)w, (HWND)l == GetDlgItem(h, IDC_VERSION) ? RGB(110, 110, 110) : RGB(20, 20, 20));
+            return (INT_PTR)GetStockObject(WHITE_BRUSH);
+        case WM_DRAWITEM: {
+            DRAWITEMSTRUCT& d = *(DRAWITEMSTRUCT*)l;
+            wchar_t t[100];
+            GetWindowTextW(d.hwndItem, t, 100);
+            FillRect(d.hDC, &d.rcItem, (HBRUSH)GetStockObject(WHITE_BRUSH));
+            HGDIOBJ old = SelectObject(d.hDC, under);
+            SetBkMode(d.hDC, TRANSPARENT);
+            SetTextColor(d.hDC, d.itemState & ODS_SELECTED ? RGB(200, 0, 0) : RGB(0, 90, 190));
+            DrawTextW(d.hDC, t, -1, &d.rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (d.itemState & ODS_FOCUS && !(d.itemState & ODS_NOFOCUSRECT)) DrawFocusRect(d.hDC, &d.rcItem);
+            SelectObject(d.hDC, old);
+            return TRUE;
+        }
+        case WM_SETCURSOR:
+            if ((HWND)w != GetDlgItem(h, IDC_YOUTUBE) && (HWND)w != GetDlgItem(h, IDC_WEBSITE)) return FALSE;
+            SetCursor(LoadCursor(NULL, IDC_HAND));
+            SetWindowLongPtrW(h, DWLP_MSGRESULT, TRUE);
+            return TRUE;
+        case WM_COMMAND: {
+            const int id = LOWORD(w);
+            if (id == IDOK || id == IDCANCEL) EndDialog(h, 0);
+            else if ((id == IDC_YOUTUBE || id == IDC_WEBSITE) && HIWORD(w) == BN_CLICKED)
+                ShellExecuteW(h, L"open", LINKS[id - IDC_YOUTUBE], NULL, NULL, SW_SHOWNORMAL);
+            return TRUE;
+        }
+        case WM_DESTROY:
+            about = NULL;
+            delete logo; logo = NULL;
+            DeleteObject(big); DeleteObject(under);
+            return TRUE;
+    }
+    return FALSE;
 }
 static void buildMenu() {
     menu = CreateMenu();
     portMenu = CreatePopupMenu();
     HMENU view = CreatePopupMenu(), picm = CreatePopupMenu(), span = CreatePopupMenu(), opt = CreatePopupMenu(), help = CreatePopupMenu();
-    HMENU trans = CreatePopupMenu(), outl = CreatePopupMenu(), pal = CreatePopupMenu(), turn = CreatePopupMenu(), src = CreatePopupMenu(), zoom = CreatePopupMenu(), enh = CreatePopupMenu();
+    HMENU trans = CreatePopupMenu(), outl = CreatePopupMenu(), pal = CreatePopupMenu(), turn = CreatePopupMenu(), src = CreatePopupMenu(), zoom = CreatePopupMenu(), enh = CreatePopupMenu(), sens = CreatePopupMenu(), rng = CreatePopupMenu();
+    for (int i = 0; i < 3; i++) AppendMenuW(rng, MF_STRING, ID_RANGE + i, RANGE_NAMES[i]);
+    for (int i = 0; i < 4; i++) AppendMenuW(sens, MF_STRING, ID_SENSE + i, SENSE_NAMES[i]);
     for (int i = 0; i < 3; i++) AppendMenuW(enh, MF_STRING, ID_ENHANCE + i, ENHANCE_NAMES[i]);
     for (int i = 0; i < 3; i++) AppendMenuW(zoom, MF_STRING, ID_ZOOM + i, ZOOM_NAMES[i]);
     for (int i = 0; i < NSPANS; i++) AppendMenuW(span, MF_STRING, ID_SPAN + i, SPAN_NAMES[i]);
@@ -1027,6 +1243,8 @@ static void buildMenu() {
 
     AppendMenuW(picm, MF_POPUP, (UINT_PTR)pal, L"&Colors\tP");
     AppendMenuW(picm, MF_POPUP, (UINT_PTR)enh, L"Enha&nce picture\tE");
+    AppendMenuW(picm, MF_POPUP, (UINT_PTR)sens, L"Sensiti&vity\tV");
+    AppendMenuW(picm, MF_POPUP, (UINT_PTR)rng, L"Camera measuring ran&ge");
     AppendMenuW(picm, MF_STRING, ID_LOCK, L"&Lock color scale\tL");
     AppendMenuW(picm, MF_STRING, ID_HOLD, L"&Hold\tH");
     AppendMenuW(picm, MF_STRING, ID_SAVE, L"&Save picture\tS");
@@ -1069,7 +1287,7 @@ static void buildMenu() {
     AppendMenuW(opt, MF_STRING, ID_REMGRAPH, L"Remember &graph on/off");
     AppendMenuW(opt, MF_STRING, ID_AUTOCAL, L"Auto-&calibrate every 3 minutes (T2S+, T3S)");
 
-    AppendMenuW(help, MF_STRING, ID_VERSION, L"Infiray Viewer, version " TEXT(APP_VERSION));
+    AppendMenuW(help, MF_STRING, ID_VERSION, L"&About Infiray Viewer " TEXT(APP_VERSION) L"...");
     AppendMenuW(help, MF_SEPARATOR, 0, NULL);
     AppendMenuW(help, MF_STRING, ID_LOG, L"Write camera-log.txt to find camera &problems");
 
@@ -1093,6 +1311,11 @@ static void checkMenu() {
     for (int i = 0; i < 3; i++) check(ID_OUTLINE + i, cfg.outline == i);
     for (int i = 0; i < NSPANS; i++) check(ID_SPAN + i, cfg.span == SPANS[i]);
     for (int i = 0; i < NPALETTES; i++) check(ID_PALETTE + i, cfg.palette == i);
+    for (int i = 0; i < 4; i++) check(ID_SENSE + i, cfg.sense == i);
+    for (int i = 0; i < 3; i++) {
+        check(ID_RANGE + i, cfg.range == i);
+        EnableMenuItem(menu, ID_RANGE + i, link_.canRange() ? MF_ENABLED : MF_GRAYED);
+    }
     for (int i = 0; i < 3; i++) check(ID_ENHANCE + i, cfg.enhance == i);
     for (int i = 0; i < 3; i++) check(ID_ZOOM + i, cfg.zoom == ZOOMS[i]);
     for (int i = 0; i < 4; i++) check(ID_TURN + i, cfg.turns == i);
@@ -1132,9 +1355,24 @@ static void command(int id) {
     else if (id >= ID_PALETTE && id < ID_PALETTE + NPALETTES) { cfg.palette = id - ID_PALETTE; buildPalette(); }
     else if (id >= ID_TURN && id < ID_TURN + 4) { cfg.turns = id - ID_TURN; reorient(); }
     else if (id >= ID_SOURCE && id < ID_SOURCE + NSOURCES) cfg.source = id - ID_SOURCE;
-    else if (id >= ID_ZOOM && id < ID_ZOOM + 3) cfg.zoom = ZOOMS[id - ID_ZOOM];
+    else if (id >= ID_ZOOM && id < ID_ZOOM + 3) { cfg.zoom = ZOOMS[id - ID_ZOOM]; freeArea = freeGraph = 0; }
+    else if (id >= ID_RANGE && id < ID_RANGE + 3) {
+        if (!link_.canRange()) return;
+        cameraRange = cfg.range = id - ID_RANGE;
+        toast = cfg.range == RANGE_AUTO ? L"Camera range: automatic" : L"";
+        SetTimer(wnd, TIMER_TOAST, 2500, NULL);
+    }
+    else if (id >= ID_SENSE && id < ID_SENSE + 4) {
+        cfg.sense = id - ID_SENSE;
+        updateTone(1);
+        static const wchar_t* const names[] = {L"low", L"medium", L"high", L"very high"};
+        toast = std::wstring(L"Sensitivity: ") + names[cfg.sense];
+        SetTimer(wnd, TIMER_TOAST, 2500, NULL);
+    }
     else if (id >= ID_ENHANCE && id < ID_ENHANCE + 3) {
         cfg.enhance = id - ID_ENHANCE;
+        enhanceLevel = cfg.enhance;
+        enhancer.reset();
         if (source.w && have) { better = enhancer.run(source, cfg.enhance); view_ = thermal::orient(better, cfg.turns, cfg.mirror); } // also while on hold
         toast = std::wstring(L"Enhancement: ") + ENHANCE_NAMES[cfg.enhance];
         SetTimer(wnd, TIMER_TOAST, 2500, NULL);
@@ -1163,6 +1401,7 @@ static void command(int id) {
         case ID_GRAPHCOLOR: if (!pickColor(cfg.trace)) return; break;
         case ID_DARK: cfg.text = RGB(120, 255, 180); cfg.back = RGB(14, 17, 22); cfg.trace = RGB(63, 169, 245); break;
         case ID_GREEN: cfg.text = RGB(255, 255, 255); cfg.back = RGB(0, 255, 0); cfg.transparency = 0; break; // for a chroma key
+        case ID_VERSION: DialogBoxParamW(GetModuleHandleW(NULL), L"ABOUT", wnd, aboutProc, 0); return;
         case ID_LOG: // connect again, so the log covers it from the start
             cameraLogOn = !cameraLogOn;
             if (cameraLogOn && !link_.port().empty()) connectTo(link_.port());
@@ -1175,6 +1414,11 @@ static void command(int id) {
         default: return;
     }
     fitWindow(); // what is shown may have changed
+    if (id >= ID_ZOOM && id < ID_ZOOM + 3 && cfg.zoom && zoomNow < cfg.zoom) {
+        wchar_t b[80];
+        swprintf(b, 80, L"Too large for this screen, shown at X%.1f", zoomNow);
+        showToast(b);
+    }
     capturePos();
     cfg.save();
     redraw();
@@ -1197,6 +1441,19 @@ static void moveSpot() {
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_FRAME: if (w == link_.id()) onFrame(); return 0;
+        case WM_RANGE: {
+            static bool asked = false; // only a change is worth a message, not what the camera had at the start
+            if (w != link_.id()) return 0;
+            if (l == RANGE_SWITCHING) { asked = true; toast = L"Camera switches its range..."; KillTimer(h, TIMER_TOAST); redraw(); return 0; }
+            if (l == RANGE_FAILED) { // back to what every camera starts with
+                cameraRange = cfg.range = RANGE_120;
+                cfg.save();
+                showToast(L"The camera did not switch its range");
+            }
+            else if (asked) showToast(l == RANGE_HIGH ? L"Camera range up to 120 \u00B0C" : L"Camera range up to 550 \u00B0C");
+            asked = false;
+            return 0;
+        }
         case WM_LINK:
             if (w == link_.id()) setState((LinkState)l);
             return 0;
@@ -1248,6 +1505,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 case 'P': command(ID_PALETTE + (cfg.palette + 1) % NPALETTES); break;
                 case 'R': command(ID_TURN + ((cfg.turns + (cfg.mirror ? 3 : 1)) & 3)); break; // always clockwise as seen
                 case 'E': command(ID_ENHANCE + (cfg.enhance + 1) % 3); break;
+                case 'V': command(ID_SENSE + (cfg.sense + 1) % 4); break;
                 case 'X': command(ID_ZOOM + (cfg.zoom == 1 ? 1 : 0)); break; // X1, X2, X1, ...
                 case VK_F11: command(ID_CLEAN); break;
                 case VK_ESCAPE: if (cfg.clean) command(ID_CLEAN); break;
@@ -1277,17 +1535,22 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return hit[cy][cx];
             }
             break;
+        case WM_SIZING: sized = (int)w; break;
         case WM_EXITSIZEMOVE: {
             RECT o;
             GetWindowRect(h, &o);
             if (o.right - o.left != fitted.cx || o.bottom - o.top != fitted.cy) cfg.zoom = 0; // resized by hand
+            if (sized && !cfg.zoom) fitWindow(true);
+            sized = 0;
             capturePos();
             cfg.save();
             redraw();
             return 0;
         }
         case WM_ENDSESSION: if (w) { capturePos(); cfg.save(); } return 0;
-        case WM_CLOSE: capturePos(); cfg.save(); DestroyWindow(h); return 0;
+        case WM_CLOSE:
+            if (about) { EndDialog(about, 0); PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+            capturePos(); cfg.save(); DestroyWindow(h); return 0;
         case WM_DESTROY: link_.close(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -1300,6 +1563,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int show) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
     cfg.load();
+    enhanceLevel = cfg.enhance;
+    cameraRange = cfg.range;
     buildPalette();
     buildMenu();
 

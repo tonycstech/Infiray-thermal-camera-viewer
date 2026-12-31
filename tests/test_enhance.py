@@ -1,7 +1,7 @@
 """Checks src/enhance.h on a simulated warm keyboard with sensor noise. Writes /tmp/keys.raw for wine_run.sh."""
 import os, subprocess, numpy as np
 here = os.path.dirname(os.path.abspath(__file__)); cli = '/tmp/enhance_cli'
-subprocess.check_call(['g++', '-std=c++17', '-O2', '-Wall', here + '/enhance_cli.cpp', '-o', cli])
+subprocess.check_call(['g++', '-std=c++17', '-O2', '-Wall', '-pthread', here + '/enhance_cli.cpp', '-o', cli])
 def keys(shift=0., over=4):
     """Rotated keys, cooler than the gaps, warmer to the upper right; drawn finer and averaged like a lens does"""
     y, x = np.mgrid[0:192 * over, 0:256 * over] / over; x = x + shift

@@ -5,6 +5,6 @@ cd "$(dirname "$0")"
 P=x86_64-w64-mingw32
 mkdir -p build
 $P-windres src/app.rc -I src -O coff -o build/app.o
-$P-g++ -std=c++17 -O2 -Wall -Wno-missing-field-initializers -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
+$P-g++ -std=c++17 -O3 -Wall -Wno-missing-field-initializers -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
   -municode -mwindows -static -s -o build/Infiray-Viewer.exe src/main.cpp build/app.o \
-  -lgdiplus -lgdi32 -lcomdlg32 -lcfgmgr32 -lws2_32 -lmfplat -lmf -lmfreadwrite -lmfuuid -lstrmiids -lole32
+  -lgdiplus -lgdi32 -lcomdlg32 -lcfgmgr32 -lws2_32 -lmfplat -lmf -lmfreadwrite -lmfuuid -lstrmiids -lole32 -lshell32

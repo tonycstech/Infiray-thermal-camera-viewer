@@ -1,5 +1,5 @@
 // Background camera reader: Windows Media Foundation, or the libusbK driver (usbk.h).
-// Posts WM_FRAME and WM_LINK (LinkState) to the window; wParam is the link id. Fetch the picture with take().
+// Posts WM_FRAME, WM_LINK (LinkState) and WM_RANGE (RangeNews) to the window; wParam is the link id. Fetch the picture with take().
 #pragma once
 #include <windows.h>
 #include <cfgmgr32.h>
@@ -10,15 +10,18 @@
 #include <strmif.h>
 #include <atomic>
 #include <memory>
+#include <thread>
 #include <mutex>
 #include <string>
 #include <vector>
+#include "enhance.h"
 #include "thermal.h"
 #include "usbk.h"
 
-#define APP_VERSION "1.4"
+#define APP_VERSION "1.6"
 
-enum { WM_FRAME = WM_APP + 1, WM_LINK };
+enum { WM_FRAME = WM_APP + 1, WM_LINK, WM_RANGE };
+enum RangeNews { RANGE_SWITCHING, RANGE_HIGH, RANGE_LOW, RANGE_FAILED }; // lParam of WM_RANGE
 enum LinkState { LINK_OFF, LINK_OPENING, LINK_NOT_FOUND, LINK_BUSY, LINK_BLOCKED, LINK_UNSUPPORTED, LINK_NO_DLL, LINK_WAITING, LINK_UNREADABLE, LINK_OK };
 
 static const wchar_t AUTO_PORT[] = L"AUTO";  // name used in the settings file for "find the thermal camera"
@@ -97,7 +100,11 @@ inline std::vector<UsbDevice> usbDevices() {
 
 // Written next to the program when switched on in the Help menu.
 static std::atomic<bool> cameraLogOn{false};
+static std::atomic<int> enhanceLevel{1}; // 0 off, 1 normal, 2 strong
+struct Picture { thermal::Frame raw, better; }; // as measured, and enhanced for the eye
 static std::atomic<bool> autoCalibrate{true};
+enum { RANGE_550, RANGE_120, RANGE_AUTO };
+static std::atomic<int> cameraRange{RANGE_120};
 inline void writeCameraLog(const std::string& text) {
     std::vector<wchar_t> p(32768);
     GetModuleFileNameW(NULL, p.data(), (DWORD)p.size());
@@ -118,9 +125,9 @@ inline std::string utf8(const std::wstring& w) {
 class Link {
     struct State {
         HWND wnd; WPARAM id; std::wstring port; HANDLE stop;
-        std::atomic<bool> calibrate{false}, canCalibrate{false};
+        std::atomic<bool> calibrate{false}, canCalibrate{false}, canRange{false};
         std::mutex m;
-        std::unique_ptr<thermal::Frame> frame; // newest picture the window has not fetched yet
+        std::unique_ptr<Picture> frame; // newest picture the window has not fetched yet
         std::string log, written;
         LinkState shown = LINK_OPENING;
         ~State() { CloseHandle(stop); }
@@ -142,20 +149,106 @@ class Link {
     HANDLE thread = NULL;
     WPARAM nextId = 0;
 
+    // Keeps the measuring range (sensor gain) of a P2 Pro at the chosen setting. Works beside the thread that reads the pictures.
+    class Range {
+        State& s; usbk::Device& cam;
+        HANDLE end = CreateEventW(NULL, TRUE, FALSE, NULL);
+        std::atomic<int> now{-1};   // 0 low, 1 high, -1 not known yet
+        std::atomic<int> pick{-1};  // what the automatic wants
+        std::atomic<bool> seen{false};
+        DWORD since = 0;            // the picture asks for the other setting since then
+        std::thread t;
+
+        void tell(RangeNews n) { PostMessageW(s.wnd, WM_RANGE, s.id, n); }
+        bool wait(DWORD ms) { return WaitForSingleObject(end, ms) == WAIT_OBJECT_0; }
+        void run() {
+            while (!seen) if (wait(50)) return; // the pictures come first
+            s.canRange = true;
+            while (cameraRange == RANGE_120) if (wait(100)) return; // what the camera starts with: leave it alone
+            for (int i = 0; now < 0; i++) {
+                const int v = cam.getProperty(usbk::Device::GAIN, end);
+                if (v == 0 || v == 1) now = v;
+                else if (i == 2 || wait(1000)) { add("Range can't be read, answer %d, error %lu", v, (unsigned long)GetLastError()); if (i == 2) { tell(RANGE_FAILED); s.canRange = false; } return; }
+            }
+            add("Range: %s gain", now ? "high" : "low");
+            int refused = -1;
+            do {
+                const int mode = cameraRange, want = mode == RANGE_AUTO ? pick < 0 ? (int)now : (int)pick : mode == RANGE_120;
+                if (want == now) { refused = -1; continue; }
+                if (refused == mode) continue; // until another setting is chosen
+                tell(RANGE_SWITCHING);
+                const DWORD t0 = GetTickCount();
+                busy = true;
+                bool ok = cam.setProperty(usbk::Device::GAIN, want, end);
+                DWORD e = ok ? 0 : GetLastError();
+                if (!ok) busy = false; // nothing changed; give the camera a moment
+                if (wait(ok ? 0 : 2000)) return;
+                const int v = cam.getProperty(usbk::Device::GAIN, end);
+                if (v == 0 || v == 1) now = v;
+                ok = now == want;
+                if (ok) wait(400); // the first pictures may still be in between
+                busy = false;
+                pick = -1;
+                add("Range to %s gain: %s after %lu ms, error %lu", want ? "high" : "low", ok ? "done" : "refused",
+                    (unsigned long)(GetTickCount() - t0), (unsigned long)e);
+                tell(!ok ? RANGE_FAILED : want ? RANGE_HIGH : RANGE_LOW);
+                refused = ok ? -1 : mode;
+                if (mode == RANGE_AUTO && wait(5000)) return; // no hurried switching back and forth
+            } while (!wait(100));
+        }
+        void add(const char* f, ...) { // the log itself belongs to the reading thread
+            char b[200];
+            va_list a;
+            va_start(a, f);
+            vsnprintf(b, sizeof b, f, a);
+            va_end(a);
+            std::lock_guard<std::mutex> l(m);
+            notes.push_back(b);
+        }
+        std::mutex m;
+        std::vector<std::string> notes;
+    public:
+        std::atomic<bool> busy{false};
+        Range(State& st, usbk::Device& c) : s(st), cam(c) { t = std::thread([this] { run(); }); }
+        ~Range() { SetEvent(end); t.join(); CloseHandle(end); s.canRange = false; }
+        Range(const Range&) = delete;
+        // Looks at every picture. Hot parts above the high range ask for low; high returns when all is cool again.
+        void see(const thermal::Frame& f) {
+            seen = true;
+            {
+                std::lock_guard<std::mutex> l(m);
+                for (auto& n : notes) s.note("%s", n.c_str());
+                if (!notes.empty()) { notes.clear(); s.saveLog(); }
+            }
+            if (busy || now < 0) { since = 0; return; }
+            const float limit = now ? 120.f : 100.f;
+            int hot = 0;
+            for (float v : f.t) hot += v > limit;
+            const bool other = now ? hot >= 6 : hot < 3;
+            if (!other) { since = 0; pick = (int)now; return; }
+            const DWORD t = GetTickCount();
+            if (!since) since = t | 1;
+            if (t - since > (now ? 500u : 3000u)) pick = !now;
+        }
+    };
+
     // Decodes frames and hands them to the window
     struct Sink {
-        State& s; thermal::Format f; thermal::TSeries ts;
+        State& s; thermal::Format f; thermal::TSeries ts; enhance::Enhancer enhancer;
         DWORD last = GetTickCount(), lastData = last;
         const DWORD opened = last;
         bool logged = false;
+        Range* range = NULL;
         Sink(State& st, thermal::Format fm) : s(st), f(fm) {}
         bool frame(const BYTE* p, size_t n) {
             lastData = GetTickCount();
-            auto o = std::make_unique<thermal::Frame>();
-            const bool ok = thermal::decode(f, p, n, *o, ts);
-            if (!logged && (ok || lastData - last > 3000)) { logged = true; describe(p, n, ok ? o.get() : NULL); }
+            auto o = std::make_unique<Picture>();
+            const bool ok = thermal::decode(f, p, n, o->raw, ts);
+            if (!logged && (ok || lastData - last > 3000)) { logged = true; describe(p, n, ok ? &o->raw : NULL); }
             if (!ok) return false;
             last = lastData;
+            if (range) { range->see(o->raw); if (range->busy) { s.report(LINK_OK); return true; } } // half switched pictures show wrong temperatures
+            o->better = enhancer.run(o->raw, enhanceLevel); // here and not in the window, which stays quick to respond
             s.report(LINK_OK);
             std::lock_guard<std::mutex> l(s.m);
             const bool post = !s.frame;
@@ -188,6 +281,7 @@ class Link {
         // False when the camera went silent and should be opened again
         bool tick() {
             const DWORD t = GetTickCount();
+            if (range && range->busy) last = lastData = t; // the camera may pause
             if (t - last > 3000) s.report(t - lastData < 1500 ? LINK_UNREADABLE : LINK_WAITING);
             return t - lastData < 10000;
         }
@@ -344,6 +438,8 @@ class Link {
         s.saveLog();
 
         Sink sink(s, c.format);
+        std::unique_ptr<Range> range;
+        if (c.format.kind == thermal::P_SERIES) { range = std::make_unique<Range>(s, cam); sink.range = range.get(); }
         uvc::Joiner join((size_t)c.format.w * c.format.streamH * 2);
         int payloads = 0, badPackets = 0, failures = 0, frames = 0;
         std::string sample;
@@ -485,8 +581,9 @@ public:
     WPARAM id() const { return st ? st->id : 0; }
     std::wstring port() const { return st ? st->port : L""; }
     bool canCalibrate() const { return st && st->canCalibrate; }
+    bool canRange() const { return st && st->canRange; }
     void calibrate() { if (st) st->calibrate = true; }
-    std::unique_ptr<thermal::Frame> take() {
+    std::unique_ptr<Picture> take() {
         if (!st) return NULL;
         std::lock_guard<std::mutex> l(st->m);
         return std::move(st->frame);

@@ -1,6 +1,7 @@
 // Turns raw USB frames of Infiray cameras into temperatures. No Windows code, so it can be tested anywhere.
 #pragma once
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <vector>
@@ -116,10 +117,13 @@ inline Frame orient(const Frame& f, int turns, bool mirror) {
     Frame o;
     o.w = turns & 1 ? f.h : f.w; o.h = turns & 1 ? f.w : f.h;
     o.t.resize(f.t.size());
-    for (int y = 0; y < o.h; y++) for (int x = 0; x < o.w; x++) {
+    // Where the first pixel comes from, and the steps to the next pixel and the next row
+    auto from = [&](int x, int y) {
         const Point p = toSensor({(x + 0.5) / o.w, (y + 0.5) / o.h}, turns, mirror);
-        o.t[(size_t)y * o.w + x] = f.t[(size_t)(p.y * f.h) * f.w + (size_t)(p.x * f.w)];
-    }
+        return (ptrdiff_t)(p.y * f.h) * f.w + (ptrdiff_t)(p.x * f.w);
+    };
+    const ptrdiff_t first = from(0, 0), dx = from(1, 0) - first, dy = from(0, 1) - first;
+    for (int y = 0; y < o.h; y++) for (int x = 0; x < o.w; x++) o.t[(size_t)y * o.w + x] = f.t[first + y * dy + x * dx];
     return o;
 }
 }

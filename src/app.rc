@@ -1,12 +1,26 @@
+#include <windows.h>
+#include "about.h"
 1 ICON "app.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,4,0,0
+FILEVERSION 1,6,0,0
 BEGIN
  BLOCK "StringFileInfo" BEGIN BLOCK "040904B0" BEGIN
   VALUE "FileDescription", "Infiray Viewer"
-  VALUE "FileVersion", "1.4"
+  VALUE "FileVersion", "1.6"
   VALUE "ProductName", "Infiray Viewer"
  END END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END
+END
+
+LOGO RCDATA "logo.png"
+ABOUT DIALOGEX 0, 0, 210, 158
+STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About Infiray Viewer"
+FONT 9, "Segoe UI"
+BEGIN
+ CTEXT "NorthWestRepair", IDC_COMPANY, 5, 98, 200, 16, SS_NOPREFIX
+ CONTROL "", IDC_YOUTUBE, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 5, 116, 200, 11
+ CONTROL "", IDC_WEBSITE, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 5, 129, 200, 11
+ RTEXT "Version 1.6", IDC_VERSION, 105, 145, 100, 9
 END
